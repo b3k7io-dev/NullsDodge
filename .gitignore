@@ -1,0 +1,28 @@
+# APK / archives / dumps
+*.apk
+*.apks
+*.xapk
+*.zip
+*.tar.gz
+*.tar
+*.7z
+
+# Analysis output
+work/
+out/
+jadx/
+apktool/
+*.dex
+*.so
+*.jar
+
+# Temp
+*.tmp
+*.log
+__pycache__/
+*.pyc
+
+# IDE
+.vscode/
+.idea/
+*.iml

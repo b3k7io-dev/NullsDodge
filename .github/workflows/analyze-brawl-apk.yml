@@ -1,0 +1,242 @@
+name: Analyze Brawl APK (Static Analysis)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: 'URL to download APK from (leave empty if apk_path is set)'
+        required: false
+        default: ''
+      apk_path:
+        description: 'Path to APK in repo or release (e.g. releases/game.apk)'
+        required: false
+        default: ''
+      abi:
+        description: 'Target ABI for .so analysis'
+        required: false
+        default: 'arm64-v8a'
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - all
+      run_jadx:
+        description: 'Decompile classes*.dex with JADX'
+        required: false
+        default: true
+        type: boolean
+      run_apktool:
+        description: 'Unpack manifest, resources and smali with apktool'
+        required: false
+        default: true
+        type: boolean
+      analyze_so:
+        description: 'Analyze native .so libraries (libg.so, etc.)'
+        required: false
+        default: true
+        type: boolean
+      jadx_xmx:
+        description: 'JADX heap size (e.g. 4g)'
+        required: false
+        default: '4g'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: analyze-brawl-apk
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      APK_FILE: ''
+      WORK_DIR: ${{ github.workspace }}/work
+      OUT_DIR: ${{ github.workspace }}/out
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Show runner info
+        run: |
+          echo "Runner: $(uname -a)"
+          echo "CPU: $(nproc) cores"
+          echo "RAM: $(free -h | awk '/^Mem:/{print $2}')"
+          echo "Disk: $(df -h / | awk 'NR==2{print $4}') available"
+          java -version 2>&1 || true
+
+      - name: Install analysis tools
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            wget unzip p7zip-full python3 python3-pip \
+            binutils llvm objdump radare2 2>/dev/null || true
+          # jadx
+          if ! command -v jadx &>/dev/null; then
+            JADX_VERSION="1.5.0"
+            wget -q "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" -O /tmp/jadx.zip
+            sudo unzip -q /tmp/jadx.zip -d /opt/jadx
+            sudo ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx
+            sudo ln -sf /opt/jadx/bin/jadx-gui /usr/local/bin/jadx-gui 2>/dev/null || true
+          fi
+          # apktool
+          if ! command -v apktool &>/dev/null; then
+            APKTOOL_VERSION="2.9.3"
+            wget -q "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar" -O /tmp/apktool.jar
+            cat > /tmp/apktool <<'EOF'
+#!/bin/bash
+exec java -jar /tmp/apktool.jar "$@"
+EOF
+            sudo chmod +x /tmp/apktool
+            sudo mv /tmp/apktool /usr/local/bin/apktool
+          fi
+          echo "jadx: $(jadx --version 2>&1 | head -1)"
+          echo "apktool: $(apktool --version 2>&1 | head -1)"
+          echo "readelf: $(readelf --version | head -1)"
+          echo "llvm-objdump: $(llvm-objdump --version 2>&1 | head -1)"
+
+      - name: Prepare directories
+        run: |
+          mkdir -p "$WORK_DIR" "$OUT_DIR"
+          echo "WORK_DIR=$WORK_DIR" >> $GITHUB_ENV
+          echo "OUT_DIR=$OUT_DIR" >> $GITHUB_ENV
+
+      - name: Resolve APK source
+        id: resolve
+        run: |
+          set -e
+          if [ -n "${{ inputs.apk_url }}" ]; then
+            echo "Downloading APK from URL..."
+            wget -q --show-progress -O "$WORK_DIR/game.apk" "${{ inputs.apk_url }}"
+          elif [ -n "${{ inputs.apk_path }}" ]; then
+            if [ ! -f "${{ inputs.apk_path }}" ]; then
+              echo "::error::APK file not found at ${{ inputs.apk_path }}"
+              exit 1
+            fi
+            cp "${{ inputs.apk_path }}" "$WORK_DIR/game.apk"
+          else
+            echo "::error::Either apk_url or apk_path must be provided"
+            exit 1
+          fi
+          ls -lh "$WORK_DIR/game.apk"
+          file "$WORK_DIR/game.apk"
+          echo "APK_SIZE=$(stat -c%s "$WORK_DIR/game.apk")" >> $GITHUB_ENV
+          echo "apk_file=$WORK_DIR/game.apk" >> $GITHUB_OUTPUT
+
+      - name: Validate APK
+        run: |
+          set -e
+          python3 -c "
+          import zipfile, sys
+          try:
+              z = zipfile.ZipFile('$WORK_DIR/game.apk')
+              bad = z.testzip()
+              if bad:
+                  print(f'Corrupt entry: {bad}')
+                  sys.exit(1)
+              print(f'ZIP OK, entries: {len(z.namelist())}')
+          except Exception as e:
+              print(f'Invalid APK: {e}')
+              sys.exit(1)
+          "
+
+      - name: Inspect APK
+        run: |
+          python3 scripts/inspect_apk.py "$WORK_DIR/game.apk" --out "$OUT_DIR/inspect_report.json"
+          cat "$OUT_DIR/inspect_report.json" | python3 -m json.tool | head -60
+
+      - name: Run apktool (unpack resources + smali)
+        if: ${{ inputs.run_apktool }}
+        run: |
+          set +e
+          mkdir -p "$OUT_DIR/apktool"
+          apktool d "$WORK_DIR/game.apk" -o "$OUT_DIR/apktool" -f 2>&1 | tail -20
+          if [ $? -ne 0 ]; then
+            echo "::warning::apktool failed, continuing"
+          else
+            echo "apktool unpack OK"
+            find "$OUT_DIR/apktool" -maxdepth 2 -type d | head -20
+          fi
+
+      - name: Run JADX (decompile DEX)
+        if: ${{ inputs.run_jadx }}
+        run: |
+          set +e
+          mkdir -p "$OUT_DIR/jadx"
+          export JAVA_TOOL_OPTIONS="-Xmx${{ inputs.jadx_xmx }}"
+          jadx -d "$OUT_DIR/jadx" "$WORK_DIR/game.apk" 2>&1 | tail -30
+          if [ $? -ne 0 ]; then
+            echo "::warning::jadx finished with errors, partial output may exist"
+          else
+            echo "jadx OK"
+          fi
+          find "$OUT_DIR/jadx" -type f | wc -l
+
+      - name: Analyze native .so libraries
+        if: ${{ inputs.analyze_so }}
+        run: |
+          set +e
+          mkdir -p "$OUT_DIR/so_analysis"
+          ABI="${{ inputs.abi }}"
+          bash scripts/analyze_so.sh "$WORK_DIR/game.apk" "$OUT_DIR/so_analysis" "$ABI"
+          echo "SO analysis done"
+          find "$OUT_DIR/so_analysis" -type f | head -30
+
+      - name: Search dump for keywords
+        run: |
+          set +e
+          python3 scripts/search_dump.py \
+            --root "$OUT_DIR" \
+            --keywords "supercell,brawl,libg,cheat,mod,unlock,gems,coins,trophy,debug,admin" \
+            --out "$OUT_DIR/search_report.json"
+          echo "Search done"
+          python3 -c "import json; d=json.load(open('$OUT_DIR/search_report.json')); print('hits:', len(d.get('hits',[])))"
+
+      - name: Create compressed artifact archive
+        run: |
+          set -e
+          cd "$OUT_DIR"
+          # Remove temp files
+          find . -name '*.tmp' -delete 2>/dev/null || true
+          # Split into parts if > 2GB (GitHub artifact limit is 2GB per artifact, 10GB total)
+          tar czf "$WORK_DIR/analysis_result.tar.gz" .
+          ls -lh "$WORK_DIR/analysis_result.tar.gz"
+          # Split if needed
+          MAX_SIZE=$((1900*1024*1024))  # 1.9GB
+          FILE_SIZE=$(stat -c%s "$WORK_DIR/analysis_result.tar.gz")
+          if [ "$FILE_SIZE" -gt "$MAX_SIZE" ]; then
+            echo "Splitting archive..."
+            split -b 1900m "$WORK_DIR/analysis_result.tar.gz" "$WORK_DIR/analysis_result.tar.gz.part_"
+            rm "$WORK_DIR/analysis_result.tar.gz"
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: brawl-apk-analysis
+          path: ${{ github.workspace }}/work/analysis_result.tar.gz*
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -rf "$WORK_DIR" 2>/dev/null || true
+          echo "Cleanup done"
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## Analysis Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- APK size: ${{ env.APK_SIZE }} bytes" >> $GITHUB_STEP_SUMMARY
+          echo "- ABI: ${{ inputs.abi }}" >> $GITHUB_STEP_SUMMARY
+          echo "- JADX: ${{ inputs.run_jadx }}" >> $GITHUB_STEP_SUMMARY
+          echo "- apktool: ${{ inputs.run_apktool }}" >> $GITHUB_STEP_SUMMARY
+          echo "- .so analysis: ${{ inputs.analyze_so }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Artifacts: brawl-apk-analysis" >> $GITHUB_STEP_SUMMARY
