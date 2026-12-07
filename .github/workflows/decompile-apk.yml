@@ -1,0 +1,329 @@
+name: Decompile APK (Java + smali + native .so)
+
+# Полный пайплайн: APK -> apktool (ресурсы + smali) + JADX (Java) + Ghidra (.so -> псевдо-C)
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Прямая ссылка на APK / XAPK / APKS (скачивается на раннере)"
+        required: false
+        default: ""
+      apk_path:
+        description: "ИЛИ путь к файлу внутри репозитория (если apk_url пуст)"
+        required: false
+        default: ""
+      abi:
+        description: "Какие .so разбирать"
+        type: choice
+        default: arm64-v8a
+        options: [arm64-v8a, armeabi-v7a, x86_64, x86, all]
+      so_filter:
+        description: "Regex по имени .so (пусто = все). Пример: ^libg\\.so$"
+        required: false
+        default: ""
+      run_apktool:
+        description: "apktool: манифест, ресурсы, smali"
+        type: boolean
+        default: true
+      run_jadx:
+        description: "JADX: classes*.dex -> Java"
+        type: boolean
+        default: true
+      run_ghidra:
+        description: "Ghidra: .so -> псевдо-C (долго)"
+        type: boolean
+        default: true
+      jadx_xmx:
+        description: "Heap для JADX"
+        required: false
+        default: "6g"
+      ghidra_budget_min:
+        description: "Лимит времени на декомпиляцию ОДНОЙ .so (мин, макс ~330)"
+        required: false
+        default: "300"
+
+env:
+  JADX_VERSION: "1.5.0"
+  APKTOOL_VERSION: "2.10.0"
+  GHIDRA_VERSION: "11.2.1"
+  GHIDRA_DATE: "20241105"
+
+permissions:
+  contents: read
+
+jobs:
+  # ───────────────────────── 1. Подготовка ─────────────────────────
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      matrix: ${{ steps.libs.outputs.matrix }}
+      has_libs: ${{ steps.libs.outputs.has_libs }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Получить APK
+        env:
+          APK_URL: ${{ inputs.apk_url }}
+          APK_PATH: ${{ inputs.apk_path }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/input work/apks
+          if [ -n "$APK_URL" ]; then
+            curl -fL --retry 3 -A "Mozilla/5.0" -o work/input/app.bin "$APK_URL"
+          elif [ -n "$APK_PATH" ]; then
+            cp "$APK_PATH" work/input/app.bin
+          else
+            echo "::error::Укажите apk_url или apk_path"; exit 1
+          fi
+          if unzip -l work/input/app.bin | grep -q ' AndroidManifest.xml$'; then
+            cp work/input/app.bin work/apks/base.apk
+          else
+            # XAPK / APKS / APKM: внутри лежат несколько .apk
+            unzip -q work/input/app.bin -d work/input/x
+            find work/input/x -name '*.apk' -exec cp {} work/apks/ \;
+          fi
+          [ -n "$(ls -A work/apks)" ] || { echo "::error::APK не найден"; exit 1; }
+          sha256sum work/apks/*.apk | tee work/INFO.txt
+          ls -lh work/apks
+
+      - name: Достать .so и собрать матрицу
+        id: libs
+        env:
+          ABI: ${{ inputs.abi }}
+          SO_FILTER: ${{ inputs.so_filter }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/native
+          for a in work/apks/*.apk; do
+            n=$(basename "$a" .apk)
+            unzip -q -o "$a" 'lib/*' -d "work/native/$n" || true
+          done
+          find work/native -type f -name '*.so' | sort > work/so_all.txt
+          if [ "$ABI" != "all" ]; then
+            grep "/lib/$ABI/" work/so_all.txt > work/so_abi.txt || true
+          else
+            cp work/so_all.txt work/so_abi.txt
+          fi
+          if [ -n "$SO_FILTER" ]; then
+            while read -r p; do
+              basename "$p" | grep -Eq "$SO_FILTER" && echo "$p"
+            done < work/so_abi.txt > work/so_sel.txt || true
+          else
+            cp work/so_abi.txt work/so_sel.txt
+          fi
+          echo "Выбрано библиотек: $(wc -l < work/so_sel.txt)"; cat work/so_sel.txt | tee -a work/INFO.txt
+          MATRIX=$(jq -R -s -c '{include: (split("\n") | map(select(length>0)) | map({path: ., id: (sub("^work/native/";"") | gsub("/";"__"))}))}' work/so_sel.txt)
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          if [ -s work/so_sel.txt ]; then echo "has_libs=true" >> "$GITHUB_OUTPUT"; else echo "has_libs=false" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-input
+          path: work/apks
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: steps.libs.outputs.has_libs == 'true'
+        with:
+          name: native-libs
+          path: work/native
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: info
+          path: work/INFO.txt
+          retention-days: 14
+
+  # ───────────────────────── 2. Java + smali + ресурсы ─────────────────────────
+  java:
+    needs: prepare
+    if: ${{ inputs.run_apktool || inputs.run_jadx }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk-input
+          path: work/apks
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Установить jadx и apktool
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/tools"
+          curl -fL -o "$HOME/tools/jadx.zip" "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip"
+          unzip -q "$HOME/tools/jadx.zip" -d "$HOME/tools/jadx"
+          curl -fL -o "$HOME/tools/apktool.jar" "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+
+      - name: apktool (ресурсы + smali)
+        if: ${{ inputs.run_apktool }}
+        run: |
+          set -uo pipefail
+          for a in work/apks/*.apk; do
+            n=$(basename "$a" .apk)
+            java -jar "$HOME/tools/apktool.jar" d -f -o "out/apktool/$n" "$a" || echo "::warning::apktool упал на $n"
+          done
+
+      - name: JADX (Java)
+        if: ${{ inputs.run_jadx }}
+        env:
+          XMX: ${{ inputs.jadx_xmx }}
+        run: |
+          set -uo pipefail
+          export JAVA_OPTS="-Xmx${XMX}"
+          for a in work/apks/*.apk; do
+            n=$(basename "$a" .apk)
+            # JADX возвращает !=0 при единичных ошибках, но результат всё равно полезен
+            "$HOME/tools/jadx/bin/jadx" -d "out/jadx/$n" --no-res --show-bad-code --threads-count 3 "$a" || echo "::warning::jadx завершился с ошибками на $n (это нормально)"
+          done
+
+      - name: Удалить пустое
+        run: find out -type d -empty -delete || true
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.run_apktool }}
+        with:
+          name: apktool-smali-resources
+          path: out/apktool
+          retention-days: 14
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.run_jadx }}
+        with:
+          name: jadx-java-sources
+          path: out/jadx
+          retention-days: 14
+          if-no-files-found: warn
+
+  # ───────────────────────── 3. Нативные .so -> псевдо-C (параллельно) ─────────────────────────
+  native:
+    needs: prepare
+    if: ${{ inputs.run_ghidra && needs.prepare.outputs.has_libs == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-libs
+          path: work/native
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Кэш Ghidra
+        id: gcache
+        uses: actions/cache@v4
+        with:
+          path: ~/tools/ghidra
+          key: ghidra-${{ env.GHIDRA_VERSION }}-${{ env.GHIDRA_DATE }}
+
+      - name: Установить Ghidra
+        if: steps.gcache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/tools/ghidra"
+          curl -fL -o /tmp/ghidra.zip "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_${GHIDRA_VERSION}_build/ghidra_${GHIDRA_VERSION}_PUBLIC_${GHIDRA_DATE}.zip"
+          unzip -q /tmp/ghidra.zip -d "$HOME/tools/ghidra"
+
+      - name: Скрипт экспорта (Jython)
+        run: |
+          mkdir -p scripts_gh out
+          cat > scripts_gh/ExportDecompiled.py <<'PYEOF'
+          # @category Export
+          # Экспорт всех функций в один .c, список функций и строки.
+          import io, os, time
+          from ghidra.app.decompiler import DecompInterface
+          from ghidra.util.task import ConsoleTaskMonitor
+
+          args = getScriptArgs()
+          outdir = args[0]
+          budget = int(args[1]) if len(args) > 1 else 3600
+          per_func = int(args[2]) if len(args) > 2 else 60
+          start = time.time()
+
+          prog = currentProgram
+          name = prog.getName()
+          ifc = DecompInterface()
+          ifc.openProgram(prog)
+          monitor = ConsoleTaskMonitor()
+
+          funcs = list(prog.getFunctionManager().getFunctions(True))
+          total = len(funcs)
+          done = 0
+          failed = 0
+          timed_out = False
+
+          c_path = os.path.join(outdir, name + ".c")
+          t_path = os.path.join(outdir, name + ".functions.tsv")
+
+          with io.open(c_path, "w", encoding="utf-8") as fc, io.open(t_path, "w", encoding="utf-8") as ft:
+              ft.write(u"address\tname\tsize\n")
+              fc.write(u"// Decompiled by Ghidra from %s (pseudo-C, not original source)\n\n" % name)
+              for f in funcs:
+                  ft.write(u"%s\t%s\t%d\n" % (f.getEntryPoint(), f.getName(), f.getBody().getNumAddresses()))
+              for i, f in enumerate(funcs):
+                  if time.time() - start > budget:
+                      timed_out = True
+                      break
+                  try:
+                      res = ifc.decompileFunction(f, per_func, monitor)
+                      if res.decompileCompleted():
+                          fc.write(u"// ---- %s @ %s ----\n" % (f.getName(), f.getEntryPoint()))
+                          fc.write(res.getDecompiledFunction().getC())
+                          fc.write(u"\n")
+                          done += 1
+                      else:
+                          failed += 1
+                  except Exception as e:
+                      failed += 1
+                  if i % 500 == 0:
+                      print("[export] %d/%d" % (i, total))
+
+          try:
+              from ghidra.program.util import DefinedDataIterator
+              with io.open(os.path.join(outdir, name + ".strings.txt"), "w", encoding="utf-8") as fs:
+                  for d in DefinedDataIterator.definedStrings(prog):
+                      fs.write(u"%s\t%s\n" % (d.getAddress(), d.getDefaultValueRepresentation()))
+          except Exception as e:
+              print("[export] strings skipped: %s" % e)
+
+          with io.open(os.path.join(outdir, name + ".summary.txt"), "w", encoding="utf-8") as fsum:
+              fsum.write(u"functions_total=%d\ndecompiled=%d\nfailed=%d\ntime_budget_exceeded=%s\n" % (total, done, failed, timed_out))
+          PYEOF
+
+      - name: Быстрый разбор ELF + Ghidra
+        env:
+          SO_PATH: ${{ matrix.path }}
+          MATRIX_ID: ${{ matrix.id }}
+          BUDGET_MIN: ${{ inputs.ghidra_budget_min }}
+        run: |
+          set -uo pipefail
+          OUT="out/$MATRIX_ID"; mkdir -p "$OUT"
+          { readelf -h "$SO_PATH"; readelf -d "$SO_PATH"; readelf -S "$SO_PATH"; } > "$OUT/readelf.txt" 2>&1 || true
+          readelf --dyn-syms -W "$SO_PATH" > "$OUT/dynsyms.txt" 2>&1 || true
+          strings -n 6 "$SO_PATH" > "$OUT/strings_raw.txt" || true
+          BUDGET=$(( ${BUDGET_MIN%%.*} * 60 ))
+          [ "$BUDGET" -gt 19800 ] && BUDGET=19800   # не дольше 5.5 ч
+          export MAXMEM=10G
+          timeout $(( BUDGET + 1500 ))s "$HOME/tools/ghidra/ghidra_${GHIDRA_VERSION}_PUBLIC/support/analyzeHeadless" \
+            /tmp/gproj proj -import "$SO_PATH" -overwrite -deleteProject \
+            -analysisTimeoutPerFile $(( BUDGET / 2 )) \
+            -scriptPath "$PWD/scripts_gh" \
+            -postScript ExportDecompiled.py "$PWD/$OUT" "$BUDGET" 60 \
+            2>&1 | tail -n 200 > "$OUT/ghidra.log" || echo "::warning::Ghidra завершился с кодом != 0 (см. ghidra.log)"
+          ls -lh "$OUT"; cat "$OUT"/*.summary.txt 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.id }}
+          path: out/${{ matrix.id }}
+          retention-days: 14
+          if-no-files-found: warn
