@@ -76,7 +76,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             wget unzip p7zip-full python3 python3-pip \
-            binutils llvm objdump radare2 2>/dev/null || true
+            binutils llvm objdump radare2 rizin 2>/dev/null || true
+          # ghidra (optional, large)
+          if ! command -v analyzeHeadless &>/dev/null; then
+            wget -q "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_11.0.3_build/ghidra_11.0.3_PUBLIC_20240116.zip" -O /tmp/ghidra.zip 2>/dev/null || true
+            if [ -f /tmp/ghidra.zip ]; then
+              sudo unzip -q /tmp/ghidra.zip -d /opt/ 2>/dev/null || true
+              sudo ln -sf /opt/ghidra_11.0.3_PUBLIC/support/analyzeHeadless /usr/local/bin/analyzeHeadless 2>/dev/null || true
+            fi
+          fi
           # jadx
           if ! command -v jadx &>/dev/null; then
             JADX_VERSION="1.5.0"

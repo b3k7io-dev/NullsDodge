@@ -58,6 +58,24 @@ for a in $ABIS; do
       timeout 300 objdump -d -M intel "$so" 2>/dev/null | head -n 20000 > "$SODIR/disasm.txt" || true
     fi
 
+    # Decompilation to C++ (best-effort, limited)
+    if command -v r2 &>/dev/null || command -v rizin &>/dev/null; then
+      R2BIN=$(command -v rizin 2>/dev/null || command -v r2 2>/dev/null)
+      echo "[*] Decompiling $name to C++ with $R2BIN..."
+      timeout 600 "$R2BIN" -q -c "aaa; s main; pdf" "$so" > "$SODIR/decompiled_main.txt" 2>/dev/null || true
+      timeout 600 "$R2BIN" -q -c "aaa; afn" "$so" > "$SODIR/functions_list.txt" 2>/dev/null || true
+    fi
+    if command -v ghidra &>/dev/null || [ -f /opt/ghidra/support/analyzeHeadless ]; then
+      GHIDRA_BIN="/opt/ghidra/support/analyzeHeadless"
+      [ -f "$GHIDRA_BIN" ] || GHIDRA_BIN=$(command -v analyzeHeadless 2>/dev/null)
+      if [ -n "$GHIDRA_BIN" ]; then
+        echo "[*] Running Ghidra headless decompilation on $name..."
+        mkdir -p "$SODIR/ghidra_proj"
+        timeout 1800 "$GHIDRA_BIN" "$SODIR/ghidra_proj" "proj_$name" -import "$so" \
+          -postScript DecompileAllFunctions.java "$SODIR/decompiled.c" 2>/dev/null || true
+      fi
+    fi
+
     echo "[+] $name done"
   done
 done
